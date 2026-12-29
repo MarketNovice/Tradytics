@@ -1,6 +1,6 @@
 async function collectSwing(tools, cfg = {}) {
   // Read-only, run inside the authenticated connector orchestrator. No REST key, DB, orders or logging writes.
-  const VERSION = "1.2.0";
+  const VERSION = "1.3.0";
   const P = "mcp__codex_apps__tradytics_b0ecb94eb71c_";
   const Q = "mcp__codex_apps__tradytics_b2d7cb5e3adc_59a33add_";
   const receipt = [];
@@ -164,6 +164,10 @@ async function collectSwing(tools, cfg = {}) {
   // One combined quote query, then acquire each selected candidate in stages, round robin.
   if(live&&candidates.length)output.quotes=await request("underlying_quotes","get_quotes",{symbol:candidates.map(c=>c.symbol).concat(["SPY","QQQ","IWM"]).join(",")},true);
   const states=candidates.map(c=>({leader:c,symbol:c.symbol,bias:c.bias}));
+  if(live){
+    let qr=[];try{if(output.quotes)qr=rows(output.quotes)}catch(e){receipt.push({label:"underlying_quotes",status:"incomplete",reason:String(e)})}
+    output.underlyingQuoteChecks=states.map(s=>{const r=qr.find(x=>x.symbol===s.symbol);const stamp=t(r?.price_at??r?.updated_at),age=(t(output.quotes?.meta?.as_of??reference)-stamp)/1000;return {symbol:s.symbol,quote:r??null,ageSeconds:age,valid:!!r&&r.stale!==true&&r.session==="regular"&&finite(r.price)&&r.price>0&&Number.isFinite(stamp)&&dateET(stamp)===session&&age>=-5&&age<=120}});
+  }
   for(const s of states){
     const a=live?{symbol:s.symbol,from:start,to:end,limit:100}:{symbol:s.symbol,date:session,limit:100};
     const p=await pages(s.symbol+":prints","get_options_flow",a,false,"id");
@@ -174,6 +178,13 @@ async function collectSwing(tools, cfg = {}) {
     const checked=p.rows.map(r=>checkContract(r,s.symbol,s.bias,entry,reference,live));
     const good=checked.filter(r=>r.structuralPass).sort((a,b)=>a.spread-b.spread||b.open_interest-a.open_interest).slice(0,3);
     s.chain={coverage:{complete:p.complete,pages:p.pages,count:p.rows.length,error:p.error,meta:p.meta},accepted:good,rejected:checked.filter(r=>!r.structuralPass).length,rejectionReasons:checked.flatMap(r=>r.reasons).reduce((a,r)=>(a[r]=(a[r]||0)+1,a),{})};
+    if(live&&good.length){
+      const j=await request(s.symbol+":final_quote","get_option_contracts",{view:"contract",contract:good[0].contract},true);
+      let r=null;
+      if(j){try{r=rows(j)[0]}catch{r=j.data?.contract&&typeof j.data.contract==="string"?j.data:null}}
+      // Do not reuse chain bid/ask to fill missing or stale single-contract snapshot fields.
+      s.finalQuote=r?checkContract(r,s.symbol,s.bias,entry,j.meta?.as_of??reference,true):null;
+    }
   }
   for(const s of states){
     const p=await pages(s.symbol+":intraday","get_price_bars",{symbol:s.symbol,timeframe:"5m",from:start,to:end,limit:100},true,"time");
@@ -190,7 +201,7 @@ async function collectSwing(tools, cfg = {}) {
   }
   output.economic=await request("economic_calendar","get_calendar",{view:"economic",country:"US",from:entry,to:addDays(entry,14),impact:"high",limit:100});
   output.calls=calls;output.quotaOrRateLimited=quota;
-  output.coverage={marketContext:Object.keys(context),shortlist:candidates.length,candidatePrints:states.filter(s=>s.flow?.coverage.complete).length,chains:states.filter(s=>s.chain?.coverage.complete).length,price:states.filter(s=>s.price?.coverage.complete&&s.price.coverage.count>0).length,volatility:states.filter(s=>s.volatility).length,earnings:states.filter(s=>s.earnings?.complete).length,underlyingQuotes:!!output.quotes,catalystVerification:"pending_independent_research"};
+  output.coverage={marketContext:Object.keys(context),shortlist:candidates.length,candidatePrints:states.filter(s=>s.flow?.coverage.complete).length,chains:states.filter(s=>s.chain?.coverage.complete).length,price:states.filter(s=>s.price?.coverage.complete&&s.price.coverage.count>0).length,volatility:states.filter(s=>s.volatility).length,earnings:states.filter(s=>s.earnings?.complete).length,underlyingQuotes:live?output.underlyingQuoteChecks?.every(r=>r.valid)===true:null,finalQuoteVerified:live?states.filter(s=>s.finalQuote?.executableQuote).length:null,catalystVerification:"pending_independent_research"};
   output.state="research_handoff_only"; // Never auto-submit or label actionable; decision requires independent catalyst and fresh quote validation.
   return output;
 }
