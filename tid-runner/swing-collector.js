@@ -1,6 +1,6 @@
 async function collectSwing(tools, cfg = {}) {
   // Read-only, run inside the authenticated connector orchestrator. No REST key, DB, orders or logging writes.
-  const VERSION = "1.1.0";
+  const VERSION = "1.2.0";
   const P = "mcp__codex_apps__tradytics_b0ecb94eb71c_";
   const Q = "mcp__codex_apps__tradytics_b2d7cb5e3adc_59a33add_";
   const receipt = [];
@@ -18,7 +18,7 @@ async function collectSwing(tools, cfg = {}) {
   const etInstant = (d,h,m) => {let x=Date.parse(d+"T"+String(h).padStart(2,"0")+":"+String(m).padStart(2,"0")+":00Z"); for(let i=0;i<2;i++){const p=parts(x);const local=Date.parse(p.year+"-"+p.month+"-"+p.day+"T"+p.hour+":"+p.minute+":00Z");x+=Date.parse(d+"T"+String(h).padStart(2,"0")+":"+String(m).padStart(2,"0")+":00Z")-local}return new Date(x).toISOString()};
   function decode(r) {
     if (!r || r.isError) throw Error("connector_error:"+(r?.content?.[0]?.text||"unknown").slice(0,220));
-    const j=r.structuredContent?.data ? r.structuredContent : JSON.parse(r.content?.find(c=>c.type==="text")?.text||"null");
+    const j=r.structuredContent?.data ? r.structuredContent : typeof r.text==="string"?JSON.parse(r.text):JSON.parse(r.content?.find(c=>c.type==="text")?.text||"null");
     if(!j || j.error || !j.data) throw Error("invalid_response:"+JSON.stringify(j?.error||j?.message||"missing data").slice(0,200));
     return j;
   }
@@ -31,11 +31,11 @@ async function collectSwing(tools, cfg = {}) {
   function cursor(j) {return j.next_cursor ?? j.data?.next_cursor ?? j.data?.rows?.next_cursor ?? null}
   function errorKind(e) {const s=String(e);if(/quota_exceeded|daily quota/i.test(s))return"quota";if(/401|403|authoriz|OPRA|permission|sign.in/i.test(s))return"authorization";if(/rate.limit|429/i.test(s))return"rate_limit";if(/no tool named|not found|unavailable|404|schema|invalid.argument|400/i.test(s))return"interface";if(/timeout|network|502|503|504|transient/i.test(s))return"transient";return"other"}
   async function request(label,endpoint,args,paidFirst=false) {
-    const routes=[P,Q] // Prefer verified public connector; paid route is interface fallback only.;
+    const routes=[P,"mcp__Tradytics__",Q]; // Raw prints never fall back to the aggregated order feed.;
     const errors=[];
     for(const prefix of routes){
       const name=prefix+endpoint;
-      if(typeof tools[name]!=="function")continue;
+      if(typeof tools[name]!=="function" || (endpoint==="get_options_flow" && prefix===Q))continue;
       for(let attempt=1;attempt<=2;attempt++){
         if(quota || calls>=maxCalls)break;
         calls++;
@@ -80,7 +80,7 @@ async function collectSwing(tools, cfg = {}) {
       if(r.symbol!==symbol || !Number.isFinite(ts) || dateET(ts)!==session || ts<t(start) || ts>t(end)){bump(excluded.out_of_session,p);continue}
       if(!finite(p)||p<=0){bump(excluded.invalid,p);continue}
       if(/complex|spread|multi.?leg/.test(cond)){bump(excluded.complex,p);continue}
-      if(!r.side_checked || !["bought","sold"].includes(r.side) || !["call","put"].includes(r.type) || !finite(r.bid)||!finite(r.ask)||r.bid<0||r.ask<=0||r.ask<=r.bid){bump(excluded.ambiguous,p);continue}
+      if(r.side_checked!==true || !["bought","sold"].includes(r.side) || !["call","put"].includes(r.type) || !finite(r.bid)||!finite(r.ask)||r.bid<0||r.ask<=0||r.ask<=r.bid){bump(excluded.ambiguous,p);continue}
       const k=r.type+"_"+r.side; bump(categories[k],p);
       const x={id:r.id,time:r.time,contract:r.contract,strike:r.strike,expiry:r.expiry,type:r.type,side:r.side,premium:p,kind:r.kind,size:r.size,oi:r.open_interest,volume:r.volume,bid:r.bid,ask:r.ask,delta:r.delta};
       significant.push(x);const gk=r.contract+":"+r.side;
@@ -89,7 +89,8 @@ async function collectSwing(tools, cfg = {}) {
     }
     const denominator=Object.values(categories).reduce((a,b)=>a+b.premium,0);
     for(const b of Object.values(categories))b.share=denominator?b.premium/denominator:null;
-    return {categories,excluded,denominator,callBuyPutBuy:categories.put_bought.premium?categories.call_bought.premium/categories.put_bought.premium:null,significant:significant.sort((a,b)=>b.premium-a.premium).slice(0,8),repeated:[...grouped.values()].filter(g=>g.count>1).sort((a,b)=>b.premium-a.premium).slice(0,5)};
+    const inferredNet=categories.call_bought.premium+categories.put_sold.premium-categories.call_sold.premium-categories.put_bought.premium;
+    return {categories,excluded,denominator,inferredNet,callBuyPutBuy:categories.put_bought.premium?categories.call_bought.premium/categories.put_bought.premium:null,significant:significant.sort((a,b)=>b.premium-a.premium).slice(0,8),repeated:[...grouped.values()].filter(g=>g.count>1).sort((a,b)=>b.premium-a.premium).slice(0,5)};
   }
   function checkContract(r,symbol,side,entry,reference,live) {
     const reasons=[];const days=dte(r.expiry,entry);
@@ -142,7 +143,9 @@ async function collectSwing(tools, cfg = {}) {
     session=dates.sort().pop();entry=status.data.next_open_at&&Number.isFinite(t(status.data.next_open_at))?dateET(t(status.data.next_open_at)):today;
   }
   const historical=live?{}:{date:session};
-  const start=etInstant(session,9,30),end=live?reference:etInstant(session,cfg.historicalEarlyClose===true?13:16,0);
+  const holidayTable=status.data.holidays; const holidayRows=holidayTable?.columns&&holidayTable?.rows?holidayTable.rows.map(r=>Object.fromEntries(holidayTable.columns.map((k,i)=>[k,r[i]]))):[];
+  const holiday=holidayRows.find(r=>r.date===session); const early=cfg.historicalEarlyClose===true||holiday?.status==="early_close";
+  const start=etInstant(session,9,30),end=live?reference:holiday?.close_at??etInstant(session,early?13:16,0);
   const context={};
   // Two concurrent requests at a time; no unbounded fan-out. Context and both directions precede candidate work.
   const jobs=[["indices","get_market",{view:"indices"}],["breadth","get_market",{view:"breadth"}],["sectors","get_market",{view:"sectors"}],["dealer","get_dealer_positioning",{view:"exposure",symbol:"SPX",greek:"gamma",limit:1,...historical}],["bullish","get_flow_summary",{view:"leaders",direction:"bullish",limit:15,...historical}],["bearish","get_flow_summary",{view:"leaders",direction:"bearish",limit:15,...historical}]];
@@ -155,7 +158,7 @@ async function collectSwing(tools, cfg = {}) {
   if(cfg.phase!=="candidate")for(const test of [r=>r.bias==="call"&&r.strategy==="continuation",r=>r.bias==="put"&&r.strategy==="continuation",r=>r.strategy==="divergence",()=>true]){
     const r=ranked.find(r=>test(r)&&!candidates.some(c=>c.symbol===r.symbol));if(r&&candidates.length<3)candidates.push(r)
   }
-  const output={version:VERSION,reference,session,entry,live,start,end,marketStatus:status.data,context:Object.fromEntries(Object.entries(context).map(([k,j])=>[k,k==="dealer"?{...j.data,rows:undefined,next_url:undefined}:j])),ranked,candidates:[],calls:0,receipt};
+  const output={version:VERSION,reference,session,entry,live,start,end,marketStatus:status.data,sessionCloseAssumption:live?"live provider time":holiday?.close_at?"provider holiday calendar":early?"verified early-close override":"standard close; verify official calendar for historical early-close exceptions",context:Object.fromEntries(Object.entries(context).map(([k,j])=>[k,k==="dealer"?{...j.data,rows:undefined,next_url:undefined}:j])),ranked,candidates:[],calls:0,receipt};
   if(cfg.phase==="context"){output.shortlist=candidates;output.calls=calls;output.state="context_handoff";output.coverage={marketContext:Object.keys(context),shortlist:candidates.length};return output}
   if(cfg.phase==="candidate"&&(!candidates.length||cfg.expectedSession!==session))return {...output,calls,state:"blocked",reason:"candidate_or_session_mismatch"};
   // One combined quote query, then acquire each selected candidate in stages, round robin.
@@ -164,7 +167,7 @@ async function collectSwing(tools, cfg = {}) {
   for(const s of states){
     const a=live?{symbol:s.symbol,from:start,to:end,limit:100}:{symbol:s.symbol,date:session,limit:100};
     const p=await pages(s.symbol+":prints","get_options_flow",a,false,"id");
-    s.flow={...classify(p.rows,s.symbol,session,start,end),coverage:{complete:p.complete,pages:p.pages,count:p.rows.length,duplicate:p.duplicate,conflicts:p.conflicts,error:p.error,meta:p.meta},endpoint:"raw-print"};
+    s.flow={...classify(p.rows,s.symbol,session,start,end),coverage:{complete:p.complete,pages:p.pages,count:p.rows.length,duplicate:p.duplicate,conflicts:p.conflicts,error:p.error,meta:p.meta},endpoint:"raw-print",aggregateNet:s.leader.net_premium_usd??null,aggregateComparison:"Different coverage/classification may prevent reconciliation; do not equate eligible raw-print net with provider net."};
   }
   for(const s of states){
     const p=await pages(s.symbol+":chain","get_option_contracts",{view:"chain",symbol:s.symbol,type:s.bias,min_dte:Math.max(0,dte(addDays(entry,8),session)),max_dte:dte(addDays(entry,14),session),min_delta:.30,max_delta:.65,min_open_interest:500,max_price:20,limit:100,...historical},true,"contract");
