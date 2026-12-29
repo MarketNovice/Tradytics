@@ -1,10 +1,10 @@
 async function collectSwing(tools, cfg = {}) {
   // Read-only, run inside the authenticated connector orchestrator. No REST key, DB, orders or logging writes.
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
   const P = "mcp__codex_apps__tradytics_b0ecb94eb71c_";
   const Q = "mcp__codex_apps__tradytics_b2d7cb5e3adc_59a33add_";
   const receipt = [];
-  const maxCalls = Math.min(65, Math.max(20, cfg.maxCalls || 55));
+  const maxCalls = Math.min(65, Math.max(5, cfg.maxCalls || 55));
   const maxPages = Math.min(12, Math.max(1, cfg.maxPages || 8));
   let calls = 0, quota = false;
   const finite = x => typeof x === "number" && Number.isFinite(x);
@@ -31,7 +31,7 @@ async function collectSwing(tools, cfg = {}) {
   function cursor(j) {return j.next_cursor ?? j.data?.next_cursor ?? j.data?.rows?.next_cursor ?? null}
   function errorKind(e) {const s=String(e);if(/quota_exceeded|daily quota/i.test(s))return"quota";if(/401|403|authoriz|OPRA|permission|sign.in/i.test(s))return"authorization";if(/rate.limit|429/i.test(s))return"rate_limit";if(/no tool named|not found|unavailable|404|schema|invalid.argument|400/i.test(s))return"interface";if(/timeout|network|502|503|504|transient/i.test(s))return"transient";return"other"}
   async function request(label,endpoint,args,paidFirst=false) {
-    const routes=paidFirst?[Q,P]:[P,Q];
+    const routes=[P,Q] // Prefer verified public connector; paid route is interface fallback only.;
     const errors=[];
     for(const prefix of routes){
       const name=prefix+endpoint;
@@ -121,7 +121,15 @@ async function collectSwing(tools, cfg = {}) {
     assert(!checkContract(c,"MO","call","2026-12-29","2026-12-29T20:01:00Z",false).executableQuote,"historical nonexecutable");
     assert(!checkContract(c,"MO","call","2026-12-29","2026-12-29T20:05:00Z",true).structuralPass,"stale rejected");
     assert(rows({data:{columns:["id"],rows:[[1]]}})[0].id===1,"table");
-    return {version:VERSION,selfTest:"PASS",assertions:9};
+    let simulatedCalls=0; const fake={
+      [P+"get_options_flow"]:async args=>{simulatedCalls++;return {structuredContent:{data:{columns:["id"],rows:args.cursor?[[2],[3]]:[[1],[2]]},next_cursor:args.cursor?null:"page2"}}}
+    };
+    // Exercise production paginator with injected fake connector by replacing only the tools parameter.
+    const realTools=tools; tools=fake;
+    const pp=await pages("synthetic_pagination","get_options_flow",{symbol:"MO",date:"2026-12-24",limit:2},false,"id");
+    tools=realTools;
+    assert(pp.complete&&pp.rows.length===3&&pp.duplicate===1&&simulatedCalls===2,"pagination dedup");
+    return {version:VERSION,selfTest:"PASS",assertions:10};
   }
   const status=await request("market_status","get_market",{view:"status"});
   if(!status||!Number.isFinite(t(status.data?.time??status.meta?.as_of)))return {version:VERSION,state:"blocked",reason:"market_status_unverified",calls,receipt};
@@ -138,16 +146,18 @@ async function collectSwing(tools, cfg = {}) {
   const context={};
   // Two concurrent requests at a time; no unbounded fan-out. Context and both directions precede candidate work.
   const jobs=[["indices","get_market",{view:"indices"}],["breadth","get_market",{view:"breadth"}],["sectors","get_market",{view:"sectors"}],["dealer","get_dealer_positioning",{view:"exposure",symbol:"SPX",greek:"gamma",limit:1,...historical}],["bullish","get_flow_summary",{view:"leaders",direction:"bullish",limit:15,...historical}],["bearish","get_flow_summary",{view:"leaders",direction:"bearish",limit:15,...historical}]];
-  for(let i=0;i<jobs.length;i+=2)await Promise.all(jobs.slice(i,i+2).map(async ([k,e,a])=>{const j=await request(k,e,a);if(j)context[k]=j}));
+  if(cfg.phase!=="candidate")for(let i=0;i<jobs.length;i+=2)await Promise.all(jobs.slice(i,i+2).map(async ([k,e,a])=>{const j=await request(k,e,a);if(j)context[k]=j}));
   let leaders=[];
   for(const k of ["bullish","bearish"])if(context[k])try{leaders.push(...rows(context[k]).map(r=>({...r,source:k}))) }catch(e){receipt.push({label:k,status:"incomplete",reason:String(e)})}
   // Ranking is a collection shortlist, NOT a trading score, and does not override APD or catalyst gates.
   const ranked=leaders.filter(r=>r.symbol&&finite(r.price)&&r.price>=5&&finite(r.net_premium_usd)&&r.net_premium_usd!==0&&finite(r.change_pct)).map(r=>({...r,bias:r.net_premium_usd>0?"call":"put",strategy:Math.sign(r.net_premium_usd)===Math.sign(r.change_pct)?"continuation":"divergence",collectionScore:Math.log1p(Math.abs(r.net_premium_usd)/1e6)*Math.max(.1,Math.min(4,r.premium_vs_average||.1))*(1+Math.min(5,Math.abs(r.change_pct))/5)})).sort((a,b)=>b.collectionScore-a.collectionScore);
-  const candidates=[];
-  for(const test of [r=>r.bias==="call"&&r.strategy==="continuation",r=>r.bias==="put"&&r.strategy==="continuation",r=>r.strategy==="divergence",()=>true]){
+  const candidates=cfg.phase==="candidate"?(cfg.candidates??[]).filter(r=>/^[A-Z][A-Z0-9.\-]{0,11}$/.test(r.symbol)&&["call","put"].includes(r.bias)).slice(0,1):[];
+  if(cfg.phase!=="candidate")for(const test of [r=>r.bias==="call"&&r.strategy==="continuation",r=>r.bias==="put"&&r.strategy==="continuation",r=>r.strategy==="divergence",()=>true]){
     const r=ranked.find(r=>test(r)&&!candidates.some(c=>c.symbol===r.symbol));if(r&&candidates.length<3)candidates.push(r)
   }
   const output={version:VERSION,reference,session,entry,live,start,end,marketStatus:status.data,context:Object.fromEntries(Object.entries(context).map(([k,j])=>[k,k==="dealer"?{...j.data,rows:undefined,next_url:undefined}:j])),ranked,candidates:[],calls:0,receipt};
+  if(cfg.phase==="context"){output.shortlist=candidates;output.calls=calls;output.state="context_handoff";output.coverage={marketContext:Object.keys(context),shortlist:candidates.length};return output}
+  if(cfg.phase==="candidate"&&(!candidates.length||cfg.expectedSession!==session))return {...output,calls,state:"blocked",reason:"candidate_or_session_mismatch"};
   // One combined quote query, then acquire each selected candidate in stages, round robin.
   if(live&&candidates.length)output.quotes=await request("underlying_quotes","get_quotes",{symbol:candidates.map(c=>c.symbol).concat(["SPY","QQQ","IWM"]).join(",")},true);
   const states=candidates.map(c=>({leader:c,symbol:c.symbol,bias:c.bias}));
